@@ -94,3 +94,10 @@ select:not([multiple]){appearance:none;-webkit-appearance:none;background-image:
 .rule-explain.is-active{background:#e9f3eb;border-color:#cfe2d1;color:#466b4e}
 .toggle-switch:focus-visible{outline:3px solid #a7c9aa;outline-offset:2px}
 @media(max-width:700px){.master-switch{white-space:normal;justify-content:space-between}.rule-row{grid-template-columns:minmax(100px,1.4fr) minmax(56px,.5fr) minmax(70px,.6fr) 42px}.rule-row input{min-width:0}}
+
+/* Locked progression card for features unlocked at later business stages. */
+.locked-feature{display:grid;justify-items:start;gap:12px;max-width:760px;padding:clamp(20px,4vw,34px)}
+.locked-feature>.hero-art{display:grid;place-items:center;width:64px;height:64px;margin:0;border-radius:18px;background:#f1f3ed;font-size:30px}
+.locked-feature>h3{margin:0}
+.locked-feature>.sub{max-width:620px;line-height:1.65}
+.locked-feature>.goal-box{width:100%;margin-top:8px}
