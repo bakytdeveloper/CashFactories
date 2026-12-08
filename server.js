@@ -1,33 +1,989 @@
-const http=require('node:http'),fs=require('node:fs'),path=require('node:path'),{DatabaseSync}=require('node:sqlite'),{randomUUID}=require('node:crypto');
-const root=__dirname,dataDir=path.join(root,'data');fs.mkdirSync(dataDir,{recursive:true});const db=new DatabaseSync(path.join(dataDir,'game.sqlite')),generationPlans=new Map();
-const defaultProducts=[['p1','Молоко 3.2%','Молочные продукты',55,82,8,26],['p2','Хлеб деревенский','Выпечка',32,55,10,34],['p3','Яблоки','Фрукты',48,79,8,22],['p4','Кофе в зёрнах','Бакалея',190,289,4,10],['p5','Шоколад','Сладости',65,105,6,18],['p6','Вода 1.5 л','Напитки',24,45,12,40],['p7','Сыр сливочный','Молочные продукты',120,185,5,13],['p8','Печенье овсяное','Сладости',42,69,6,19]];
-db.exec("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS stores(id TEXT PRIMARY KEY,name TEXT,location TEXT,created_at TEXT); CREATE TABLE IF NOT EXISTS products(id TEXT PRIMARY KEY,name TEXT,category TEXT,cost INTEGER,price INTEGER,min_stock INTEGER,active INTEGER DEFAULT 1); CREATE TABLE IF NOT EXISTS stock(store_id TEXT,product_id TEXT,quantity INTEGER,PRIMARY KEY(store_id,product_id)); CREATE TABLE IF NOT EXISTS operations(id TEXT PRIMARY KEY,type TEXT,store_id TEXT,at TEXT,amount INTEGER,items TEXT,details TEXT); CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT);");
-db.transaction=fn=>{db.exec('BEGIN IMMEDIATE');try{let x=fn();db.exec('COMMIT');return x}catch(e){db.exec('ROLLBACK');throw e}};
-const get=(k,d)=>{let x=db.prepare('SELECT value FROM settings WHERE key=?').get(k);return x?JSON.parse(x.value):d},set=(k,v)=>db.prepare('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(k,JSON.stringify(v));
-db.prepare("UPDATE stores SET name='CashFactories' WHERE id='s1' AND name='Уголёк'").run();db.prepare("UPDATE stores SET name=replace(name,'Уголёк','CashFactories') WHERE name LIKE 'Уголёк №%'").run();
-if(!db.prepare('SELECT 1 FROM stores LIMIT 1').get()){db.prepare('INSERT INTO stores VALUES(?,?,?,?)').run('s1','CashFactories','Центральный район',new Date().toISOString());let a=defaultProducts;for(let [id,n,c,co,pr,m,q] of a){db.prepare('INSERT INTO products VALUES(?,?,?,?,?,?,1)').run(id,n,c,co,pr,m);db.prepare('INSERT INTO stock VALUES(?,?,?)').run('s1',id,q)}for(let [k,v] of Object.entries({stage:'kiosk',owner:0,auto:{enabled:false,rules:[]},adapt:{weights:{},runs:[]},day:1}))set(k,v)}
-function state(){let stores=db.prepare('SELECT * FROM stores').all(),products=db.prepare('SELECT * FROM products ORDER BY category,name').all(),stock=db.prepare('SELECT * FROM stock').all(),ops=db.prepare('SELECT * FROM operations ORDER BY at DESC,rowid DESC').all().map(x=>({...x,items:JSON.parse(x.items)})),sales=ops.filter(x=>x.type==='sale'),rev=sales.reduce((a,x)=>a+x.amount,0),spend=ops.filter(x=>['supply','auto'].includes(x.type)).reduce((a,x)=>a+x.amount,0),owner=ops.filter(x=>x.type==='withdraw').reduce((a,x)=>a+x.amount,0);return {stores,products,stock,operations:ops,stage:get('stage','kiosk'),owner,balance:100000+rev-spend-owner,revenue:rev,spend,profit:rev-spend,auto:get('auto',{enabled:false,rules:[]}),adapt:get('adapt',{weights:{},runs:[]}),day:get('day',1),metrics:{salesCount:sales.length,units:sales.reduce((a,x)=>a+x.items.reduce((b,i)=>b+i.qty,0),0)}}}
-function qty(s,p){return db.prepare('SELECT quantity FROM stock WHERE store_id=? AND product_id=?').get(s,p)?.quantity||0}
-function stockMap(s){return Object.fromEntries(db.prepare('SELECT product_id,quantity FROM stock WHERE store_id=? ORDER BY product_id').all(s).map(x=>[x.product_id,x.quantity]))}
-function assertStore(s){if(!db.prepare('SELECT 1 FROM stores WHERE id=?').get(s))throw Error('Магазин не найден. Выберите существующую точку.')}
-function hasStockRecord(s,p){return !!db.prepare('SELECT 1 FROM stock WHERE store_id=? AND product_id=?').get(s,p)}
-function op(t,s,amount,items,details,at){db.prepare('INSERT INTO operations VALUES(?,?,?,?,?,?,?)').run(randomUUID(),t,s,at||new Date().toISOString(),amount,JSON.stringify(items),details||'')}
-function planAutoOrders(stocks,balance,products,cfg){let orders=[],byId=new Map(products.map(p=>[p.id,p])),seen=new Set();for(let r of Array.isArray(cfg?.rules)?cfg.rules:[]){if(!r||typeof r.productId!=='string'||seen.has(r.productId))continue;seen.add(r.productId);let p=byId.get(r.productId);if(!r.enabled||!p||!Number.isSafeInteger(r.threshold)||r.threshold<0||!Number.isSafeInteger(r.target)||r.target<=r.threshold)continue;let hasStock=Object.hasOwn(stocks,p.id),current=stocks[p.id],needed=hasStock?Math.max(0,r.target-current):0;if((hasStock&&!(current<=r.threshold&&needed>0))||!hasStock){if(!hasStock)orders.push({productId:p.id,name:p.name,qty:0,unit:p.cost,cost:0,success:false,reason:'Отказ: отсутствует складская запись'});continue}let cost=needed*p.cost,success=balance>=cost;orders.push({productId:p.id,name:p.name,qty:needed,unit:p.cost,cost,success,reason:success?'Автозаказ при низком остатке':'Отказ: недостаточно денег'});if(success){stocks[p.id]+=needed;balance-=cost}}return {orders,balance}}
-function autoOrder(s){assertStore(s);if(get('stage','kiosk')==='kiosk')return [];let cfg=get('auto',{enabled:false,rules:[]}),products=db.prepare('SELECT * FROM products WHERE active=1 ORDER BY id').all(),stocks=stockMap(s),plan=planAutoOrders(stocks,state().balance,products,cfg),events=[];for(let x of plan.orders){let items=[{productId:x.productId,name:x.name,qty:x.qty,unit:x.unit}];if(!x.success){op('auto',s,0,items,x.reason);events.push(x.name+': '+(x.reason.includes('денег')?'не хватило денег':'нет записи склада'));continue}let result=db.prepare('UPDATE stock SET quantity=quantity+? WHERE store_id=? AND product_id=?').run(x.qty,s,x.productId);if(result.changes!==1)throw Error('Автозаказ отменён: складская запись товара изменилась.');op('auto',s,x.cost,items,'Автозаказ при низком остатке');events.push(x.name+': заказано '+x.qty)}return events}
-function generationFingerprint(s){let products=db.prepare('SELECT id,name,category,cost,price,min_stock,active FROM products ORDER BY id').all();return JSON.stringify({store:s,balance:state().balance,day:get('day',1),products,stock:stockMap(s),auto:get('auto',{enabled:false,rules:[]}),weights:get('adapt',{weights:{}}).weights||{}})}
-function action(b){return db.transaction(()=>{let s=typeof b.storeId==='string'&&b.storeId?b.storeId:'s1';if(['sale','supply','withdraw','previewGenerate','confirmGenerate'].includes(b.action))assertStore(s);if(['sale','supply'].includes(b.action)){if(!Array.isArray(b.items)||!b.items.length)throw Error('Добавьте товары и количество.');let quantities=new Map();for(let i of b.items){if(!i||typeof i.productId!=='string'||typeof i.qty!=='number'||!Number.isSafeInteger(i.qty)||i.qty<=0)throw Error('Количество каждого товара должно быть положительным целым числом.');let next=(quantities.get(i.productId)||0)+i.qty;if(!Number.isSafeInteger(next))throw Error('Слишком большое количество товара.');quantities.set(i.productId,next)}let lines=[],total=0;for(let [productId,n] of quantities){let p=db.prepare('SELECT * FROM products WHERE id=? AND active=1').get(productId);if(!p)throw Error('Проверьте товар: он не найден или отключён.');let shelf=db.prepare('SELECT quantity FROM stock WHERE store_id=? AND product_id=?').get(s,productId);if(!shelf)throw Error('Операция отменена: для товара «'+p.name+'» не найдена складская запись.');if(b.action==='sale'&&n>shelf.quantity)throw Error('Недостаточно товара «'+p.name+'»: на складе '+shelf.quantity+', запрошено '+n+'.');let unit=b.action==='sale'?p.price:p.cost;total+=unit*n;if(!Number.isSafeInteger(total))throw Error('Сумма операции слишком велика.');lines.push({productId:p.id,name:p.name,qty:n,unit})}if(b.action==='supply'&&total>state().balance)return {message:'Недостаточно денег: нужно '+total.toLocaleString('ru-RU')+' ₽, в кассе '+state().balance.toLocaleString('ru-RU')+' ₽. Остатки не изменены.',info:true};for(let i of lines){let result=db.prepare('UPDATE stock SET quantity=quantity+? WHERE store_id=? AND product_id=?').run(b.action==='sale'?-i.qty:i.qty,s,i.productId);if(result.changes!==1)throw Error('Операция отменена: остаток товара не удалось обновить.')}op(b.action,s,total,lines,b.action==='sale'?'Продажа покупателю':'Поставка от поставщика');let events=b.action==='sale'?autoOrder(s):[];generationPlans.clear();return {message:(b.action==='sale'?'Продажа':'Поставка')+' на '+total.toLocaleString('ru-RU')+' ₽ проведена.',events}}
-    if(b.action==='withdraw'){let n=Number(b.amount);if(!Number.isSafeInteger(n)||n<1)throw Error('Укажите сумму не меньше 1 ₽.');if(n>state().balance)return {message:'В кассе недостаточно денег для изъятия '+n.toLocaleString('ru-RU')+' ₽. Баланс не изменён.',info:true};op('withdraw',s,n,[],'Изъятие владельца');generationPlans.clear();return {message:'Забрали '+n+' ₽. Сумма учтена отдельно.'}}
-    if(b.action==='autoConfig'){if(get('stage','kiosk')==='kiosk')throw Error('Автопополнение откроется после перехода от ларька к магазину.');if(!Array.isArray(b.rules))throw Error('Список правил автозаказа задан некорректно.');let seen=new Set(),rules=[];for(let r of b.rules){if(!r||typeof r.productId!=='string'||seen.has(r.productId))throw Error('Для каждого товара допускается только одно правило автозаказа.');seen.add(r.productId);let ruleProduct=db.prepare('SELECT cost FROM products WHERE id=? AND active=1').get(r.productId);if(!ruleProduct)throw Error('Правило ссылается на отсутствующий товар.');if(typeof r.threshold!=='number'||!Number.isSafeInteger(r.threshold)||r.threshold<0)throw Error('Порог должен быть целым числом не меньше нуля.');if(typeof r.target!=='number'||!Number.isSafeInteger(r.target)||r.target<=r.threshold)throw Error('Целевой остаток должен быть целым числом и превышать порог.');if(!Number.isSafeInteger(r.target*ruleProduct.cost))throw Error('Целевой остаток слишком велик для цены товара.');rules.push({productId:r.productId,threshold:r.threshold,target:r.target,enabled:r.enabled===true})}set('auto',{enabled:b.enabled===true,rules});generationPlans.clear();return {message:'Автозаказ настроен.'}}
-    if(b.action==='previewGenerate'){if(typeof b.days!=='number'||!Number.isSafeInteger(b.days)||b.days<1||b.days>30)throw Error('Укажите от 1 до 30 целых игровых дней.');let days=b.days,base=Date.now()-days*86400000,ps=db.prepare('SELECT * FROM products WHERE active=1 ORDER BY id').all(),cfg=get('adapt',{weights:{}}),auto=get('stage','kiosk')==='kiosk'?{enabled:false,rules:[]}:get('auto',{enabled:false,rules:[]}),stocks=stockMap(s),balance=state().balance,fingerprint=generationFingerprint(s),sales=[],missed=0,revenue=0,units=0,autoItems=[],autoFailures=[];for(let d=0;d<days;d++){for(let j=0;j<3+Math.floor(Math.random()*4);j++){let list=[];for(let z=0;z<1+Math.floor(Math.random()*3)&&ps.length;z++){let p=ps[Math.floor(Math.random()*ps.length)],q=Object.hasOwn(stocks,p.id)?stocks[p.id]:0,w=cfg.weights?.[p.id]||1,n=Math.min(q,Math.max(1,Math.round((1+Math.random()*3)*w)));if(n>0&&!list.some(x=>x.productId===p.id))list.push({productId:p.id,name:p.name,qty:n,unit:p.price})}if(!list.length){missed++;continue}let amount=list.reduce((a,x)=>a+x.qty*x.unit,0),at=new Date(base+(d+1)*86400000+j*60000).toISOString();if(!Number.isSafeInteger(amount))throw Error('Сумма симуляции слишком велика.');for(let x of list)stocks[x.productId]-=x.qty;sales.push({items:list,amount,at,autoOrders:[]});revenue+=amount;units+=list.reduce((a,x)=>a+x.qty,0);balance+=amount;let plan=planAutoOrders(stocks,balance,ps,auto);balance=plan.balance;sales.at(-1).autoOrders=plan.orders;for(let x of plan.orders)(x.success?autoItems:autoFailures).push(x)}}let totals={};for(let sale of sales)for(let i of sale.items){if(!totals[i.productId])totals[i.productId]={name:i.name,qty:0};totals[i.productId].qty+=i.qty}let planId=randomUUID();generationPlans.set(planId,{storeId:s,days,sales,saleCount:sales.length,missed,units,revenue,fingerprint});return {message:'Предварительный план рассчитан.',preview:{planId,days,saleCount:sales.length,units,revenue,missed,autoItems,autoFailures,products:Object.values(totals).sort((a,b)=>b.qty-a.qty)}}}
-    if(b.action==='confirmGenerate'){let plan=generationPlans.get(b.planId);if(!plan||plan.storeId!==s)throw Error('План устарел или уже подтверждён. Рассчитайте его ещё раз.');if(plan.fingerprint!==generationFingerprint(s))throw Error('Цены, остатки, баланс или правила изменились после предпросмотра. Рассчитайте план заново.');generationPlans.clear();for(let d=0;d<plan.days;d++)set('day',get('day',1)+1);let events=[];for(let sale of plan.sales){for(let i of sale.items){let result=db.prepare('UPDATE stock SET quantity=quantity-? WHERE store_id=? AND product_id=?').run(i.qty,s,i.productId);if(result.changes!==1)throw Error('План отменён: складская запись товара изменилась.')}op('sale',s,sale.amount,sale.items,'Смоделированный покупатель',sale.at);for(let x of sale.autoOrders){let items=[{productId:x.productId,name:x.name,qty:x.qty,unit:x.unit}];if(!x.success){op('auto',s,0,items,x.reason,new Date(Date.parse(sale.at)+1).toISOString());events.push(x.name+': '+(x.reason.includes('денег')?'не хватило денег':'нет записи склада'));continue}let result=db.prepare('UPDATE stock SET quantity=quantity+? WHERE store_id=? AND product_id=?').run(x.qty,s,x.productId);if(result.changes!==1)throw Error('План отменён: автозаказ не смог обновить склад.');op('auto',s,x.cost,items,'Автозаказ при низком остатке',new Date(Date.parse(sale.at)+1).toISOString());events.push(x.name+': заказано '+x.qty)}}return {message:'Симуляция завершена: '+plan.saleCount+' покупок, '+plan.units+' товаров, выручка '+plan.revenue.toLocaleString('ru-RU')+' ₽. Пропущено из-за отсутствия товара: '+plan.missed+'.',events}}
+'use strict';
 
-    if(b.action==='adapt'){let rows=db.prepare("SELECT items FROM operations WHERE type='sale'").all();if(rows.length<5)throw Error('Нужно минимум 5 продаж для адаптации.');let totals={};for(let r of rows)for(let i of JSON.parse(r.items))totals[i.productId]=(totals[i.productId]||0)+i.qty;let max=Math.max(1,...Object.values(totals)),c=get('adapt',{weights:{},runs:[]});c.weights={};for(let p of db.prepare('SELECT id FROM products').all())c.weights[p.id]=Math.max(.65,Math.min(1.6,+(0.8+.8*(totals[p.id]||0)/max).toFixed(2)));c.runs.push({at:new Date().toISOString(),sales:rows.length,totals});set('adapt',c);generationPlans.clear();return {message:'Спрос пересчитан по '+rows.length+' продажам. Изменения влияют только на будущую генерацию.'}}
-    if(b.action==='resetAdapt'){set('adapt',{weights:{},runs:[]});generationPlans.clear();return {message:'Адаптация сброшена, история сохранена.'}}
-    if(b.action==='resetDemo'){generationPlans.clear();db.exec('DELETE FROM operations');db.prepare('DELETE FROM stock WHERE store_id<>?').run('s1');db.prepare('DELETE FROM stores WHERE id<>?').run('s1');db.prepare('UPDATE stores SET name=?,location=? WHERE id=?').run('CashFactories','Главный магазин','s1');for(let [id,n,c,co,pr,m,q] of defaultProducts){db.prepare('INSERT INTO products VALUES(?,?,?,?,?,?,1) ON CONFLICT(id) DO UPDATE SET name=excluded.name,category=excluded.category,cost=excluded.cost,price=excluded.price,min_stock=excluded.min_stock,active=1').run(id,n,c,co,pr,m);db.prepare('INSERT INTO stock VALUES(?,?,?) ON CONFLICT(store_id,product_id) DO UPDATE SET quantity=excluded.quantity').run('s1',id,q)}db.exec("DELETE FROM stock WHERE product_id NOT IN ('p1','p2','p3','p4','p5','p6','p7','p8')");db.exec("DELETE FROM products WHERE id NOT IN ('p1','p2','p3','p4','p5','p6','p7','p8')");for(let [k,v] of Object.entries({stage:'kiosk',owner:0,auto:{enabled:false,rules:[]},adapt:{weights:{},runs:[]},day:1}))set(k,v);return {message:'Демо сброшено: восстановлен стандартный каталог из 8 товаров.'}}
-    if(b.action==='upgrade'){let st=get('stage','kiosk'),x=state();if(st==='kiosk'&&!(x.revenue>=50000&&x.balance>=90000))return {message:'Для перехода в магазин нужны выручка 50 000 ₽ и баланс 90 000 ₽.',info:true};if(st==='shop'&&!(x.revenue>=180000&&x.balance>=180000))return {message:'Для открытия сети нужны выручка 180 000 ₽ и баланс 180 000 ₽.',info:true};if(st==='kiosk'){set('stage','shop');generationPlans.clear();return {message:'Ларёк стал магазином! Открыты автозаказ и расширенный ассортимент.'}}if(st==='shop'){let n=db.prepare('SELECT count(*) n FROM stores').get().n+1,id='s'+Date.now();db.prepare('INSERT INTO stores VALUES(?,?,?,?)').run(id,'CashFactories №'+n,'Район '+n,new Date().toISOString());for(let p of db.prepare('SELECT id FROM products').all())db.prepare('INSERT INTO stock VALUES(?,?,0)').run(id,p.id);set('stage','chain');generationPlans.clear();return {message:'Открыта сеть! Добавлена торговая точка с отдельным складом.'}}return {message:'Торговая сеть уже открыта.',info:true}}
-    if(b.action==='addProduct'){let id=randomUUID(),n=String(b.name||'').trim(),co=Number(b.cost),pr=Number(b.price),m=Number(b.min_stock);if(!n||!Number.isSafeInteger(co)||!Number.isSafeInteger(pr)||pr<=co||co<0||!Number.isSafeInteger(m)||m<0)throw Error('Цены должны быть целыми, цена продажи — выше закупочной, минимум — целым числом от нуля.');db.prepare('INSERT INTO products VALUES(?,?,?,?,?,?,1)').run(id,n,b.category||'Разное',co,pr,m);for(let x of db.prepare('SELECT id FROM stores').all())db.prepare('INSERT INTO stock VALUES(?,?,0)').run(x.id,id);generationPlans.clear();return {message:'Товар «'+n+'» добавлен.'}}
-    if(b.action==='deleteProduct'){let p=db.prepare('SELECT * FROM products WHERE id=?').get(b.id);if(!p)throw Error('Товар не найден.');let total=db.prepare('SELECT COALESCE(SUM(quantity),0) n FROM stock WHERE product_id=?').get(p.id).n;if(total>0)throw Error('Удалить товар можно, когда его остаток во всех магазинах равен нулю. Сейчас на складе '+total+' шт.');db.prepare('DELETE FROM stock WHERE product_id=?').run(p.id);db.prepare('DELETE FROM products WHERE id=?').run(p.id);let a=get('auto',{enabled:false,rules:[]});a.rules=(a.rules||[]).filter(r=>r.productId!==p.id);set('auto',a);let d=get('adapt',{weights:{},runs:[]});delete d.weights[p.id];set('adapt',d);generationPlans.clear();return {message:'Товар «'+p.name+'» удалён из каталога. История операций сохранена.'}}
-    if(b.action==='editProduct'){let p=db.prepare('SELECT * FROM products WHERE id=?').get(b.id);if(!p)throw Error('Товар не найден.');let n=String(b.name||'').trim(),co=Number(b.cost),pr=Number(b.price),m=Number(b.min_stock);if(!n||!Number.isSafeInteger(co)||!Number.isSafeInteger(pr)||co<0||pr<=co||!Number.isSafeInteger(m)||m<0)throw Error('Цены и минимум должны быть целыми числами; проверьте, что цена продажи выше закупочной.');db.prepare('UPDATE products SET name=?,category=?,cost=?,price=?,min_stock=? WHERE id=?').run(n,String(b.category||p.category),co,pr,m,p.id);generationPlans.clear();return {message:'Товар «'+n+'» обновлён.'}}
-    throw Error('Неизвестная команда.')})}
-const mime={'.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.js':'text/javascript; charset=utf-8','.svg':'image/svg+xml'};
-http.createServer((req,res)=>{if(req.url==='/api/state'){res.setHeader('Content-Type','application/json');return res.end(JSON.stringify(state()))}if(req.method==='POST'&&req.url==='/api/action'){let raw='';req.on('data',x=>raw+=x);req.on('end',()=>{try{let x=action(JSON.parse(raw||'{}'));res.setHeader('Content-Type','application/json');res.end(JSON.stringify({ok:true,...x,state:state()}))}catch(e){let expectedFunds=/недостаточно (денег|средств)/i.test(e.message);res.statusCode=expectedFunds?200:400;res.setHeader('Content-Type','application/json');res.end(JSON.stringify(expectedFunds?{ok:true,info:true,message:e.message,state:state()}:{ok:false,error:e.message,state:state()}))}});return}let f=path.join(root,'public',req.url.split('?')[0]==='/'?'index.html':req.url.split('?')[0]);fs.readFile(f,(e,d)=>{if(e){res.statusCode=404;return res.end('Not found')}res.setHeader('Content-Type',mime[path.extname(f)]||'application/octet-stream');res.end(d)})}).listen(process.env.PORT||4173,'127.0.0.1',()=>console.log('CashFactories: http://localhost:'+(process.env.PORT||4173)));
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
+const { randomUUID } = require('node:crypto');
+
+const root = __dirname;
+const dataDir = path.join(root, 'data');
+fs.mkdirSync(dataDir, { recursive: true });
+
+const db = new DatabaseSync(path.join(dataDir, 'game.sqlite'));
+const generationPlans = new Map();
+
+const defaultProducts = [
+    ['p1', 'Молоко 3.2%', 'Молочные продукты', 55, 82, 8, 26],
+    ['p2', 'Хлеб деревенский', 'Выпечка', 32, 55, 10, 34],
+    ['p3', 'Яблоки', 'Фрукты', 48, 79, 8, 22],
+    ['p4', 'Кофе в зёрнах', 'Бакалея', 190, 289, 4, 10],
+    ['p5', 'Шоколад', 'Сладости', 65, 105, 6, 18],
+    ['p6', 'Вода 1.5 л', 'Напитки', 24, 45, 12, 40],
+    ['p7', 'Сыр сливочный', 'Молочные продукты', 120, 185, 5, 13],
+    ['p8', 'Печенье овсяное', 'Сладости', 42, 69, 6, 19]
+];
+
+db.exec(`
+  PRAGMA journal_mode=WAL;
+  CREATE TABLE IF NOT EXISTS stores(
+    id TEXT PRIMARY KEY, name TEXT, location TEXT, created_at TEXT
+  );
+  CREATE TABLE IF NOT EXISTS products(
+    id TEXT PRIMARY KEY, name TEXT, category TEXT, cost INTEGER,
+    price INTEGER, min_stock INTEGER, active INTEGER DEFAULT 1
+  );
+  CREATE TABLE IF NOT EXISTS stock(
+    store_id TEXT, product_id TEXT, quantity INTEGER,
+    PRIMARY KEY(store_id, product_id)
+  );
+  CREATE TABLE IF NOT EXISTS operations(
+    id TEXT PRIMARY KEY, type TEXT, store_id TEXT, at TEXT,
+    amount INTEGER, items TEXT, details TEXT
+  );
+  CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+`);
+
+db.transaction = fn => {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+        const result = fn();
+        db.exec('COMMIT');
+        return result;
+    } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+    }
+};
+
+const get = (key, fallback) => {
+    const row = db.prepare('SELECT value FROM settings WHERE key=?').get(key);
+    return row ? JSON.parse(row.value) : fallback;
+};
+
+const set = (key, value) => db.prepare(
+    'INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value'
+).run(key, JSON.stringify(value));
+
+db.prepare("UPDATE stores SET name='CashFactories' WHERE id='s1' AND name='Уголёк'").run();
+db.prepare("UPDATE stores SET name=replace(name,'Уголёк','CashFactories') WHERE name LIKE 'Уголёк №%'").run();
+
+if (!db.prepare('SELECT 1 FROM stores LIMIT 1').get()) {
+    db.prepare('INSERT INTO stores VALUES(?,?,?,?)').run(
+        's1', 'CashFactories', 'Центральный район', new Date().toISOString()
+    );
+
+    for (const [id, name, category, cost, price, minStock, quantity] of defaultProducts) {
+        db.prepare('INSERT INTO products VALUES(?,?,?,?,?,?,1)')
+            .run(id, name, category, cost, price, minStock);
+        db.prepare('INSERT INTO stock VALUES(?,?,?)').run('s1', id, quantity);
+    }
+
+    for (const [key, value] of Object.entries({
+        stage: 'kiosk',
+        owner: 0,
+        auto: { enabled: false, rules: [] },
+        adapt: { weights: {}, runs: [] },
+        day: 1
+    })) set(key, value);
+}
+
+function state() {
+    const stores = db.prepare('SELECT * FROM stores').all();
+    const products = db.prepare('SELECT * FROM products ORDER BY category,name').all();
+    const stock = db.prepare('SELECT * FROM stock').all();
+    const operations = db.prepare('SELECT * FROM operations ORDER BY at DESC,rowid DESC')
+        .all()
+        .map(row => ({ ...row, items: JSON.parse(row.items) }));
+
+    const sales = operations.filter(row => row.type === 'sale');
+    const revenue = sales.reduce((sum, row) => sum + row.amount, 0);
+    const spend = operations
+        .filter(row => ['supply', 'auto'].includes(row.type))
+        .reduce((sum, row) => sum + row.amount, 0);
+    const owner = operations
+        .filter(row => row.type === 'withdraw')
+        .reduce((sum, row) => sum + row.amount, 0);
+
+    return {
+        stores,
+        products,
+        stock,
+        operations,
+        stage: get('stage', 'kiosk'),
+        owner,
+        balance: 100000 + revenue - spend - owner,
+        revenue,
+        spend,
+        profit: revenue - spend,
+        auto: get('auto', { enabled: false, rules: [] }),
+        adapt: get('adapt', { weights: {}, runs: [] }),
+        day: get('day', 1),
+        metrics: {
+            salesCount: sales.length,
+            units: sales.reduce(
+                (sum, row) => sum + row.items.reduce((subtotal, item) => subtotal + item.qty, 0),
+                0
+            )
+        }
+    };
+}
+
+function qty(storeId, productId) {
+    return db.prepare('SELECT quantity FROM stock WHERE store_id=? AND product_id=?')
+        .get(storeId, productId)?.quantity || 0;
+}
+
+function stockMap(storeId) {
+    return Object.fromEntries(
+        db.prepare('SELECT product_id,quantity FROM stock WHERE store_id=? ORDER BY product_id')
+            .all(storeId)
+            .map(row => [row.product_id, row.quantity])
+    );
+}
+
+function assertStore(storeId) {
+    if (!db.prepare('SELECT 1 FROM stores WHERE id=?').get(storeId)) {
+        throw Error('Магазин не найден. Выберите существующую точку.');
+    }
+}
+
+function op(type, storeId, amount, items, details, at) {
+    db.prepare('INSERT INTO operations VALUES(?,?,?,?,?,?,?)').run(
+        randomUUID(),
+        type,
+        storeId,
+        at || new Date().toISOString(),
+        amount,
+        JSON.stringify(items),
+        details || ''
+    );
+}
+
+function planAutoOrders(stocks, balance, products, config) {
+    const orders = [];
+    const byId = new Map(products.map(product => [product.id, product]));
+    const seen = new Set();
+
+    for (const rule of Array.isArray(config?.rules) ? config.rules : []) {
+        if (!rule || typeof rule.productId !== 'string' || seen.has(rule.productId)) continue;
+        seen.add(rule.productId);
+
+        const product = byId.get(rule.productId);
+        if (
+            !rule.enabled ||
+            !product ||
+            !Number.isSafeInteger(rule.threshold) ||
+            rule.threshold < 0 ||
+            !Number.isSafeInteger(rule.target) ||
+            rule.target <= rule.threshold
+        ) continue;
+
+        const hasStock = Object.hasOwn(stocks, product.id);
+        const current = stocks[product.id];
+        const needed = hasStock ? Math.max(0, rule.target - current) : 0;
+
+        if (!hasStock) {
+            orders.push({
+                productId: product.id,
+                name: product.name,
+                qty: 0,
+                unit: product.cost,
+                cost: 0,
+                success: false,
+                reason: 'Отказ: отсутствует складская запись'
+            });
+            continue;
+        }
+
+        if (!(current <= rule.threshold && needed > 0)) continue;
+
+        const cost = needed * product.cost;
+        const success = balance >= cost;
+
+        orders.push({
+            productId: product.id,
+            name: product.name,
+            qty: needed,
+            unit: product.cost,
+            cost,
+            success,
+            reason: success ? 'Автозаказ при низком остатке' : 'Отказ: недостаточно денег'
+        });
+
+        if (success) {
+            stocks[product.id] += needed;
+            balance -= cost;
+        }
+    }
+
+    return { orders, balance };
+}
+
+/*
+ * Автопополнение:
+ * - работает только на этапе магазина/сети;
+ * - работает только при включённом общем переключателе;
+ * - проверяет каждое активное правило;
+ * - при нехватке денег пишет отказ в журнал, не меняя склад и кассу.
+ */
+function autoOrder(storeId) {
+    assertStore(storeId);
+
+    const config = get('auto', { enabled: false, rules: [] });
+
+    // Важно: общий выключатель отключает автозаказы целиком.
+    if (get('stage', 'kiosk') === 'kiosk' || config.enabled !== true) return [];
+
+    const products = db.prepare('SELECT * FROM products WHERE active=1 ORDER BY id').all();
+    const stocks = stockMap(storeId);
+    const plan = planAutoOrders(stocks, state().balance, products, config);
+    const events = [];
+
+    for (const order of plan.orders) {
+        const items = [{
+            productId: order.productId,
+            name: order.name,
+            qty: order.qty,
+            unit: order.unit
+        }];
+
+        if (!order.success) {
+            op('auto', storeId, 0, items, order.reason);
+            events.push(
+                order.name + ': ' +
+                (order.reason.includes('денег') ? 'не хватило денег' : 'нет записи склада')
+            );
+            continue;
+        }
+
+        const result = db.prepare(
+            'UPDATE stock SET quantity=quantity+? WHERE store_id=? AND product_id=?'
+        ).run(order.qty, storeId, order.productId);
+
+        if (result.changes !== 1) {
+            throw Error('Автозаказ отменён: складская запись товара изменилась.');
+        }
+
+        op('auto', storeId, order.cost, items, 'Автозаказ при низком остатке');
+        events.push(order.name + ': заказано ' + order.qty);
+    }
+
+    return events;
+}
+
+function generationFingerprint(storeId) {
+    const products = db.prepare(
+        'SELECT id,name,category,cost,price,min_stock,active FROM products ORDER BY id'
+    ).all();
+
+    return JSON.stringify({
+        store: storeId,
+        balance: state().balance,
+        day: get('day', 1),
+        products,
+        stock: stockMap(storeId),
+        auto: get('auto', { enabled: false, rules: [] }),
+        weights: get('adapt', { weights: {} }).weights || {}
+    });
+}
+
+function action(body) {
+    return db.transaction(() => {
+        const storeId = typeof body.storeId === 'string' && body.storeId ? body.storeId : 's1';
+
+        if (['sale', 'supply', 'withdraw', 'previewGenerate', 'confirmGenerate'].includes(body.action)) {
+            assertStore(storeId);
+        }
+
+        if (body.action === 'sale' || body.action === 'supply') {
+            if (!Array.isArray(body.items) || !body.items.length) {
+                throw Error('Добавьте товары и количество.');
+            }
+
+            const quantities = new Map();
+
+            for (const item of body.items) {
+                if (
+                    !item ||
+                    typeof item.productId !== 'string' ||
+                    typeof item.qty !== 'number' ||
+                    !Number.isSafeInteger(item.qty) ||
+                    item.qty <= 0
+                ) {
+                    throw Error('Количество каждого товара должно быть положительным целым числом.');
+                }
+
+                const next = (quantities.get(item.productId) || 0) + item.qty;
+                if (!Number.isSafeInteger(next)) throw Error('Слишком большое количество товара.');
+                quantities.set(item.productId, next);
+            }
+
+            const lines = [];
+            let total = 0;
+
+            for (const [productId, quantity] of quantities) {
+                const product = db.prepare(
+                    'SELECT * FROM products WHERE id=? AND active=1'
+                ).get(productId);
+
+                if (!product) throw Error('Проверьте товар: он не найден или отключён.');
+
+                const shelf = db.prepare(
+                    'SELECT quantity FROM stock WHERE store_id=? AND product_id=?'
+                ).get(storeId, productId);
+
+                if (!shelf) {
+                    throw Error('Операция отменена: для товара «' + product.name + '» не найдена складская запись.');
+                }
+
+                if (body.action === 'sale' && quantity > shelf.quantity) {
+                    throw Error(
+                        'Недостаточно товара «' + product.name + '»: на складе ' +
+                        shelf.quantity + ', запрошено ' + quantity + '.'
+                    );
+                }
+
+                const unit = body.action === 'sale' ? product.price : product.cost;
+                total += unit * quantity;
+
+                if (!Number.isSafeInteger(total)) throw Error('Сумма операции слишком велика.');
+
+                lines.push({ productId: product.id, name: product.name, qty: quantity, unit });
+            }
+
+            if (body.action === 'supply' && total > state().balance) {
+                return {
+                    message:
+                        'Недостаточно денег: нужно ' + total.toLocaleString('ru-RU') +
+                        ' ₽, в кассе ' + state().balance.toLocaleString('ru-RU') +
+                        ' ₽. Остатки не изменены.',
+                    info: true
+                };
+            }
+
+            for (const item of lines) {
+                const result = db.prepare(
+                    'UPDATE stock SET quantity=quantity+? WHERE store_id=? AND product_id=?'
+                ).run(body.action === 'sale' ? -item.qty : item.qty, storeId, item.productId);
+
+                if (result.changes !== 1) {
+                    throw Error('Операция отменена: остаток товара не удалось обновить.');
+                }
+            }
+
+            op(
+                body.action,
+                storeId,
+                total,
+                lines,
+                body.action === 'sale' ? 'Продажа покупателю' : 'Поставка от поставщика'
+            );
+
+            // После каждой продажи сразу проверяем правила автопополнения.
+            const events = body.action === 'sale' ? autoOrder(storeId) : [];
+            generationPlans.clear();
+
+            return {
+                message:
+                    (body.action === 'sale' ? 'Продажа' : 'Поставка') +
+                    ' на ' + total.toLocaleString('ru-RU') + ' ₽ проведена.',
+                events
+            };
+        }
+
+        if (body.action === 'withdraw') {
+            const amount = Number(body.amount);
+
+            if (!Number.isSafeInteger(amount) || amount < 1) {
+                throw Error('Укажите сумму не меньше 1 ₽.');
+            }
+
+            if (amount > state().balance) {
+                return {
+                    message:
+                        'В кассе недостаточно денег для изъятия ' +
+                        amount.toLocaleString('ru-RU') + ' ₽. Баланс не изменён.',
+                    info: true
+                };
+            }
+
+            op('withdraw', storeId, amount, [], 'Изъятие владельца');
+            generationPlans.clear();
+            return { message: 'Забрали ' + amount + ' ₽. Сумма учтена отдельно.' };
+        }
+
+        if (body.action === 'autoConfig') {
+            if (get('stage', 'kiosk') === 'kiosk') {
+                throw Error('Автопополнение откроется после перехода от ларька к магазину.');
+            }
+
+            if (!Array.isArray(body.rules)) {
+                throw Error('Список правил автозаказа задан некорректно.');
+            }
+
+            const seen = new Set();
+            const rules = [];
+
+            for (const rule of body.rules) {
+                if (
+                    !rule ||
+                    typeof rule.productId !== 'string' ||
+                    seen.has(rule.productId)
+                ) {
+                    throw Error('Для каждого товара допускается только одно правило автозаказа.');
+                }
+
+                seen.add(rule.productId);
+
+                const product = db.prepare(
+                    'SELECT cost FROM products WHERE id=? AND active=1'
+                ).get(rule.productId);
+
+                if (!product) throw Error('Правило ссылается на отсутствующий товар.');
+
+                if (
+                    typeof rule.threshold !== 'number' ||
+                    !Number.isSafeInteger(rule.threshold) ||
+                    rule.threshold < 0
+                ) {
+                    throw Error('Порог должен быть целым числом не меньше нуля.');
+                }
+
+                if (
+                    typeof rule.target !== 'number' ||
+                    !Number.isSafeInteger(rule.target) ||
+                    rule.target <= rule.threshold
+                ) {
+                    throw Error('Целевой остаток должен быть целым числом и превышать порог.');
+                }
+
+                if (!Number.isSafeInteger(rule.target * product.cost)) {
+                    throw Error('Целевой остаток слишком велик для цены товара.');
+                }
+
+                rules.push({
+                    productId: rule.productId,
+                    threshold: rule.threshold,
+                    target: rule.target,
+                    enabled: rule.enabled === true
+                });
+            }
+
+            // Сначала сохраняем настройки, затем немедленно проверяем склад.
+            set('auto', { enabled: body.enabled === true, rules });
+            generationPlans.clear();
+
+            // Если включённый товар уже на пороге или ниже, заказ выполняется сейчас.
+            // Если денег недостаточно, autoOrder запишет отказ в журнал операций.
+            const events = autoOrder(storeId);
+
+            return {
+                message: 'Автозаказ настроен. Остатки проверены.',
+                events
+            };
+        }
+
+        if (body.action === 'previewGenerate') {
+            if (
+                typeof body.days !== 'number' ||
+                !Number.isSafeInteger(body.days) ||
+                body.days < 1 ||
+                body.days > 30
+            ) {
+                throw Error('Укажите от 1 до 30 целых игровых дней.');
+            }
+
+            const days = body.days;
+            const base = Date.now() - days * 86400000;
+            const products = db.prepare(
+                'SELECT * FROM products WHERE active=1 ORDER BY id'
+            ).all();
+            const adapt = get('adapt', { weights: {} });
+            const auto = get('stage', 'kiosk') === 'kiosk'
+                ? { enabled: false, rules: [] }
+                : get('auto', { enabled: false, rules: [] });
+
+            const stocks = stockMap(storeId);
+            let balance = state().balance;
+            const fingerprint = generationFingerprint(storeId);
+            const sales = [];
+            let missed = 0;
+            let revenue = 0;
+            let units = 0;
+            const autoItems = [];
+            const autoFailures = [];
+
+            for (let day = 0; day < days; day++) {
+                for (let j = 0; j < 3 + Math.floor(Math.random() * 4); j++) {
+                    const list = [];
+
+                    for (let z = 0; z < 1 + Math.floor(Math.random() * 3) && products.length; z++) {
+                        const product = products[Math.floor(Math.random() * products.length)];
+                        const available = Object.hasOwn(stocks, product.id) ? stocks[product.id] : 0;
+                        const weight = adapt.weights?.[product.id] || 1;
+                        const quantity = Math.min(
+                            available,
+                            Math.max(1, Math.round((1 + Math.random() * 3) * weight))
+                        );
+
+                        if (quantity > 0 && !list.some(item => item.productId === product.id)) {
+                            list.push({
+                                productId: product.id,
+                                name: product.name,
+                                qty: quantity,
+                                unit: product.price
+                            });
+                        }
+                    }
+
+                    if (!list.length) {
+                        missed++;
+                        continue;
+                    }
+
+                    const amount = list.reduce((sum, item) => sum + item.qty * item.unit, 0);
+                    const at = new Date(base + (day + 1) * 86400000 + j * 60000).toISOString();
+
+                    if (!Number.isSafeInteger(amount)) throw Error('Сумма симуляции слишком велика.');
+
+                    for (const item of list) stocks[item.productId] -= item.qty;
+
+                    sales.push({ items: list, amount, at, autoOrders: [] });
+                    revenue += amount;
+                    units += list.reduce((sum, item) => sum + item.qty, 0);
+                    balance += amount;
+
+                    const plan = auto.enabled === true
+                        ? planAutoOrders(stocks, balance, products, auto)
+                        : { orders: [], balance };
+
+                    balance = plan.balance;
+                    sales.at(-1).autoOrders = plan.orders;
+
+                    for (const order of plan.orders) {
+                        (order.success ? autoItems : autoFailures).push(order);
+                    }
+                }
+            }
+
+            const totals = {};
+
+            for (const sale of sales) {
+                for (const item of sale.items) {
+                    if (!totals[item.productId]) {
+                        totals[item.productId] = { name: item.name, qty: 0 };
+                    }
+                    totals[item.productId].qty += item.qty;
+                }
+            }
+
+            const planId = randomUUID();
+
+            generationPlans.set(planId, {
+                storeId,
+                days,
+                sales,
+                saleCount: sales.length,
+                missed,
+                units,
+                revenue,
+                fingerprint
+            });
+
+            return {
+                message: 'Предварительный план рассчитан.',
+                preview: {
+                    planId,
+                    days,
+                    saleCount: sales.length,
+                    units,
+                    revenue,
+                    missed,
+                    autoItems,
+                    autoFailures,
+                    products: Object.values(totals).sort((a, b) => b.qty - a.qty)
+                }
+            };
+        }
+
+        if (body.action === 'confirmGenerate') {
+            const plan = generationPlans.get(body.planId);
+
+            if (!plan || plan.storeId !== storeId) {
+                throw Error('План устарел или уже подтверждён. Рассчитайте его ещё раз.');
+            }
+
+            if (plan.fingerprint !== generationFingerprint(storeId)) {
+                throw Error('Цены, остатки, баланс или правила изменились после предпросмотра. Рассчитайте план заново.');
+            }
+
+            generationPlans.clear();
+
+            for (let day = 0; day < plan.days; day++) {
+                set('day', get('day', 1) + 1);
+            }
+
+            const events = [];
+
+            for (const sale of plan.sales) {
+                for (const item of sale.items) {
+                    const result = db.prepare(
+                        'UPDATE stock SET quantity=quantity-? WHERE store_id=? AND product_id=?'
+                    ).run(item.qty, storeId, item.productId);
+
+                    if (result.changes !== 1) {
+                        throw Error('План отменён: складская запись товара изменилась.');
+                    }
+                }
+
+                op('sale', storeId, sale.amount, sale.items, 'Смоделированный покупатель', sale.at);
+
+                for (const order of sale.autoOrders) {
+                    const items = [{
+                        productId: order.productId,
+                        name: order.name,
+                        qty: order.qty,
+                        unit: order.unit
+                    }];
+
+                    if (!order.success) {
+                        op(
+                            'auto',
+                            storeId,
+                            0,
+                            items,
+                            order.reason,
+                            new Date(Date.parse(sale.at) + 1).toISOString()
+                        );
+                        events.push(
+                            order.name + ': ' +
+                            (order.reason.includes('денег') ? 'не хватило денег' : 'нет записи склада')
+                        );
+                        continue;
+                    }
+
+                    const result = db.prepare(
+                        'UPDATE stock SET quantity=quantity+? WHERE store_id=? AND product_id=?'
+                    ).run(order.qty, storeId, order.productId);
+
+                    if (result.changes !== 1) {
+                        throw Error('План отменён: автозаказ не смог обновить склад.');
+                    }
+
+                    op(
+                        'auto',
+                        storeId,
+                        order.cost,
+                        items,
+                        'Автозаказ при низком остатке',
+                        new Date(Date.parse(sale.at) + 1).toISOString()
+                    );
+                    events.push(order.name + ': заказано ' + order.qty);
+                }
+            }
+
+            return {
+                message:
+                    'Симуляция завершена: ' + plan.saleCount + ' покупок, ' +
+                    plan.units + ' товаров, выручка ' +
+                    plan.revenue.toLocaleString('ru-RU') +
+                    ' ₽. Пропущено из-за отсутствия товара: ' + plan.missed + '.',
+                events
+            };
+        }
+
+        if (body.action === 'adapt') {
+            const rows = db.prepare("SELECT items FROM operations WHERE type='sale'").all();
+
+            if (rows.length < 5) throw Error('Нужно минимум 5 продаж для адаптации.');
+
+            const totals = {};
+
+            for (const row of rows) {
+                for (const item of JSON.parse(row.items)) {
+                    totals[item.productId] = (totals[item.productId] || 0) + item.qty;
+                }
+            }
+
+            const max = Math.max(1, ...Object.values(totals));
+            const config = get('adapt', { weights: {}, runs: [] });
+
+            config.weights = {};
+
+            for (const product of db.prepare('SELECT id FROM products').all()) {
+                config.weights[product.id] = Math.max(
+                    0.65,
+                    Math.min(1.6, +(0.8 + 0.8 * (totals[product.id] || 0) / max).toFixed(2))
+                );
+            }
+
+            config.runs.push({
+                at: new Date().toISOString(),
+                sales: rows.length,
+                totals
+            });
+
+            set('adapt', config);
+            generationPlans.clear();
+
+            return {
+                message:
+                    'Спрос пересчитан по ' + rows.length +
+                    ' продажам. Изменения влияют только на будущую генерацию.'
+            };
+        }
+
+        if (body.action === 'resetAdapt') {
+            set('adapt', { weights: {}, runs: [] });
+            generationPlans.clear();
+            return { message: 'Адаптация сброшена, история сохранена.' };
+        }
+
+        if (body.action === 'resetDemo') {
+            generationPlans.clear();
+            db.exec('DELETE FROM operations');
+            db.prepare('DELETE FROM stock WHERE store_id<>?').run('s1');
+            db.prepare('DELETE FROM stores WHERE id<>?').run('s1');
+            db.prepare('UPDATE stores SET name=?,location=? WHERE id=?')
+                .run('CashFactories', 'Главный магазин', 's1');
+
+            for (const [id, name, category, cost, price, minStock, quantity] of defaultProducts) {
+                db.prepare(`
+          INSERT INTO products VALUES(?,?,?,?,?,?,1)
+          ON CONFLICT(id) DO UPDATE SET
+            name=excluded.name,
+            category=excluded.category,
+            cost=excluded.cost,
+            price=excluded.price,
+            min_stock=excluded.min_stock,
+            active=1
+        `).run(id, name, category, cost, price, minStock);
+
+                db.prepare(`
+          INSERT INTO stock VALUES(?,?,?)
+          ON CONFLICT(store_id,product_id) DO UPDATE SET quantity=excluded.quantity
+        `).run('s1', id, quantity);
+            }
+
+            db.exec("DELETE FROM stock WHERE product_id NOT IN ('p1','p2','p3','p4','p5','p6','p7','p8')");
+            db.exec("DELETE FROM products WHERE id NOT IN ('p1','p2','p3','p4','p5','p6','p7','p8')");
+
+            for (const [key, value] of Object.entries({
+                stage: 'kiosk',
+                owner: 0,
+                auto: { enabled: false, rules: [] },
+                adapt: { weights: {}, runs: [] },
+                day: 1
+            })) set(key, value);
+
+            return { message: 'Демо сброшено: восстановлен стандартный каталог из 8 товаров.' };
+        }
+
+        if (body.action === 'upgrade') {
+            const stage = get('stage', 'kiosk');
+            const current = state();
+
+            if (stage === 'kiosk' && !(current.revenue >= 50000 && current.balance >= 90000)) {
+                return {
+                    message: 'Для перехода в магазин нужны выручка 50 000 ₽ и баланс 90 000 ₽.',
+                    info: true
+                };
+            }
+
+            if (stage === 'shop' && !(current.revenue >= 180000 && current.balance >= 180000)) {
+                return {
+                    message: 'Для открытия сети нужны выручка 180 000 ₽ и баланс 180 000 ₽.',
+                    info: true
+                };
+            }
+
+            if (stage === 'kiosk') {
+                set('stage', 'shop');
+                generationPlans.clear();
+                return { message: 'Ларёк стал магазином! Открыты автозаказ и расширенный ассортимент.' };
+            }
+
+            if (stage === 'shop') {
+                const number = db.prepare('SELECT count(*) n FROM stores').get().n + 1;
+                const id = 's' + Date.now();
+
+                db.prepare('INSERT INTO stores VALUES(?,?,?,?)')
+                    .run(id, 'CashFactories №' + number, 'Район ' + number, new Date().toISOString());
+
+                for (const product of db.prepare('SELECT id FROM products').all()) {
+                    db.prepare('INSERT INTO stock VALUES(?,?,0)').run(id, product.id);
+                }
+
+                set('stage', 'chain');
+                generationPlans.clear();
+                return { message: 'Открыта сеть! Добавлена торговая точка с отдельным складом.' };
+            }
+
+            return { message: 'Торговая сеть уже открыта.', info: true };
+        }
+
+        if (body.action === 'addProduct') {
+            const id = randomUUID();
+            const name = String(body.name || '').trim();
+            const cost = Number(body.cost);
+            const price = Number(body.price);
+            const minStock = Number(body.min_stock);
+
+            if (
+                !name ||
+                !Number.isSafeInteger(cost) ||
+                !Number.isSafeInteger(price) ||
+                price <= cost ||
+                cost < 0 ||
+                !Number.isSafeInteger(minStock) ||
+                minStock < 0
+            ) {
+                throw Error('Цены должны быть целыми, цена продажи — выше закупочной, минимум — целым числом от нуля.');
+            }
+
+            db.prepare('INSERT INTO products VALUES(?,?,?,?,?,?,1)')
+                .run(id, name, body.category || 'Разное', cost, price, minStock);
+
+            for (const store of db.prepare('SELECT id FROM stores').all()) {
+                db.prepare('INSERT INTO stock VALUES(?,?,0)').run(store.id, id);
+            }
+
+            generationPlans.clear();
+            return { message: 'Товар «' + name + '» добавлен.' };
+        }
+
+        if (body.action === 'deleteProduct') {
+            const product = db.prepare('SELECT * FROM products WHERE id=?').get(body.id);
+            if (!product) throw Error('Товар не найден.');
+
+            const total = db.prepare(
+                'SELECT COALESCE(SUM(quantity),0) n FROM stock WHERE product_id=?'
+            ).get(product.id).n;
+
+            if (total > 0) {
+                throw Error(
+                    'Удалить товар можно, когда его остаток во всех магазинах равен нулю. Сейчас на складе ' +
+                    total + ' шт.'
+                );
+            }
+
+            db.prepare('DELETE FROM stock WHERE product_id=?').run(product.id);
+            db.prepare('DELETE FROM products WHERE id=?').run(product.id);
+
+            const auto = get('auto', { enabled: false, rules: [] });
+            auto.rules = (auto.rules || []).filter(rule => rule.productId !== product.id);
+            auto.enabled = auto.rules.some(rule => rule.enabled);
+            set('auto', auto);
+
+            const adapt = get('adapt', { weights: {}, runs: [] });
+            delete adapt.weights[product.id];
+            set('adapt', adapt);
+
+            generationPlans.clear();
+            return {
+                message: 'Товар «' + product.name + '» удалён из каталога. История операций сохранена.'
+            };
+        }
+
+        if (body.action === 'editProduct') {
+            const product = db.prepare('SELECT * FROM products WHERE id=?').get(body.id);
+            if (!product) throw Error('Товар не найден.');
+
+            const name = String(body.name || '').trim();
+            const cost = Number(body.cost);
+            const price = Number(body.price);
+            const minStock = Number(body.min_stock);
+
+            if (
+                !name ||
+                !Number.isSafeInteger(cost) ||
+                !Number.isSafeInteger(price) ||
+                cost < 0 ||
+                price <= cost ||
+                !Number.isSafeInteger(minStock) ||
+                minStock < 0
+            ) {
+                throw Error('Цены и минимум должны быть целыми числами; проверьте, что цена продажи выше закупочной.');
+            }
+
+            db.prepare(
+                'UPDATE products SET name=?,category=?,cost=?,price=?,min_stock=? WHERE id=?'
+            ).run(name, String(body.category || product.category), cost, price, minStock, product.id);
+
+            generationPlans.clear();
+            return { message: 'Товар «' + name + '» обновлён.' };
+        }
+
+        throw Error('Неизвестная команда.');
+    });
+}
+
+const mime = {
+    '.html': 'text/html; charset=utf-8',
+    '.css': 'text/css; charset=utf-8',
+    '.js': 'text/javascript; charset=utf-8',
+    '.svg': 'image/svg+xml'
+};
+
+http.createServer((req, res) => {
+    if (req.url === '/api/state') {
+        res.setHeader('Content-Type', 'application/json');
+        return res.end(JSON.stringify(state()));
+    }
+
+    if (req.method === 'POST' && req.url === '/api/action') {
+        let raw = '';
+
+        req.on('data', chunk => {
+            raw += chunk;
+            if (raw.length > 1_000_000) {
+                res.statusCode = 413;
+                res.end('Request too large');
+                req.destroy();
+            }
+        });
+
+        req.on('end', () => {
+            try {
+                const result = action(JSON.parse(raw || '{}'));
+                res.setHeader('Content-Type', 'application/json');
+                res.end(JSON.stringify({ ok: true, ...result, state: state() }));
+            } catch (error) {
+                const expectedFunds = /недостаточно (денег|средств)/i.test(error.message);
+                res.statusCode = expectedFunds ? 200 : 400;
+                res.setHeader('Content-Type', 'application/json');
+
+                res.end(JSON.stringify(
+                    expectedFunds
+                        ? { ok: true, info: true, message: error.message, state: state() }
+                        : { ok: false, error: error.message, state: state() }
+                ));
+            }
+        });
+
+        return;
+    }
+
+    const requestPath = decodeURIComponent((req.url || '/').split('?')[0]);
+    const relativePath = requestPath === '/' ? 'index.html' : requestPath.replace(/^\/+/, '');
+    const publicRoot = path.resolve(root, 'public');
+    const filePath = path.resolve(publicRoot, relativePath);
+
+    if (filePath !== publicRoot && !filePath.startsWith(publicRoot + path.sep)) {
+        res.statusCode = 403;
+        return res.end('Forbidden');
+    }
+
+    fs.readFile(filePath, (error, data) => {
+        if (error) {
+            res.statusCode = 404;
+            return res.end('Not found');
+        }
+
+        res.setHeader('Content-Type', mime[path.extname(filePath)] || 'application/octet-stream');
+        res.end(data);
+    });
+}).listen(process.env.PORT || 4173, '127.0.0.1', () => {
+    console.log('CashFactories: http://localhost:' + (process.env.PORT || 4173));
+});
