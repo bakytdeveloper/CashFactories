@@ -48,7 +48,7 @@ db.exec(`
   );
   CREATE TABLE IF NOT EXISTS operations(
     id TEXT PRIMARY KEY, type TEXT, store_id TEXT, at TEXT,
-    amount INTEGER, items TEXT, details TEXT
+    amount INTEGER, items TEXT, details TEXT, batch_id TEXT, batch_day INTEGER
   );
   CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
 `);
@@ -66,6 +66,14 @@ db.transaction = fn => {
 };
 
 // Безопасные миграции для уже существующих баз SQLite.
+const operationColumns = db.prepare('PRAGMA table_info(operations)').all().map(row => row.name);
+if (!operationColumns.includes('batch_id')) {
+    db.exec('ALTER TABLE operations ADD COLUMN batch_id TEXT');
+}
+if (!operationColumns.includes('batch_day')) {
+    db.exec('ALTER TABLE operations ADD COLUMN batch_day INTEGER');
+}
+
 const storeColumns = db.prepare('PRAGMA table_info(stores)').all().map(row => row.name);
 if (!storeColumns.includes('is_active')) {
     db.exec('ALTER TABLE stores ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1');
@@ -138,7 +146,7 @@ function state() {
     const stores = db.prepare('SELECT * FROM stores').all();
     const products = db.prepare('SELECT * FROM products ORDER BY category,name').all();
     const stock = db.prepare('SELECT * FROM stock').all();
-    const operations = db.prepare('SELECT * FROM operations ORDER BY at DESC,rowid DESC')
+    const operations = db.prepare('SELECT rowid AS sequence,* FROM operations ORDER BY rowid DESC')
         .all()
         .map(row => ({ ...row, items: JSON.parse(row.items) }));
 
@@ -207,15 +215,20 @@ function assertStoreActive(storeId) {
     }
 }
 
-function op(type, storeId, amount, items, details, at) {
-    db.prepare('INSERT INTO operations VALUES(?,?,?,?,?,?,?)').run(
+function op(type, storeId, amount, items, details, at, batchId = null, batchDay = null) {
+    db.prepare(`
+      INSERT INTO operations(id,type,store_id,at,amount,items,details,batch_id,batch_day)
+      VALUES(?,?,?,?,?,?,?,?,?)
+    `).run(
         randomUUID(),
         type,
         storeId,
         at || new Date().toISOString(),
         amount,
         JSON.stringify(items),
-        details || ''
+        details || '',
+        batchId,
+        batchDay
     );
 }
 
@@ -559,7 +572,6 @@ function action(body) {
             }
 
             const days = body.days;
-            const base = Date.now() - days * 86400000;
             const products = db.prepare(`
               SELECT p.id,p.name,p.category,sp.cost,sp.price,sp.min_stock,sp.active
               FROM products p JOIN store_products sp ON sp.product_id=p.id
@@ -581,7 +593,8 @@ function action(body) {
             const autoFailures = [];
 
             for (let day = 0; day < days; day++) {
-                for (let j = 0; j < 3 + Math.floor(Math.random() * 4); j++) {
+                const buyersToday = 3 + Math.floor(Math.random() * 4);
+                for (let j = 0; j < buyersToday; j++) {
                     const list = [];
 
                     for (let z = 0; z < 1 + Math.floor(Math.random() * 3) && products.length; z++) {
@@ -609,13 +622,11 @@ function action(body) {
                     }
 
                     const amount = list.reduce((sum, item) => sum + item.qty * item.unit, 0);
-                    const at = new Date(base + (day + 1) * 86400000 + j * 60000).toISOString();
-
                     if (!Number.isSafeInteger(amount)) throw Error('Сумма симуляции слишком велика.');
 
                     for (const item of list) stocks[item.productId] -= item.qty;
 
-                    sales.push({ items: list, amount, at, autoOrders: [] });
+                    sales.push({ items: list, amount, day: day + 1, autoOrders: [] });
                     revenue += amount;
                     units += list.reduce((sum, item) => sum + item.qty, 0);
                     balance += amount;
@@ -647,10 +658,9 @@ function action(body) {
             const planId = randomUUID();
 
             generationPlans.set(planId, {
+                batchId: planId,
                 storeId,
                 days,
-                from: new Date(base).toISOString(),
-                to: new Date(base + days * 86400000).toISOString(),
                 sales,
                 saleCount: sales.length,
                 missed,
@@ -693,8 +703,19 @@ function action(body) {
             }
 
             const events = [];
+            // Все операции получают реальное время проведения, а batch_day хранит игровой день.
+            // Это не смешивает исторические даты симуляции с уже существовавшей финансовой историей.
+            const batchClockStart = Date.now() - Math.max(0, plan.sales.length - 1) * 1000;
+            let batchFrom = null;
+            let batchTo = null;
+            let saleIndex = 0;
 
             for (const sale of plan.sales) {
+                const saleAt = new Date(batchClockStart + saleIndex * 1000).toISOString();
+                saleIndex++;
+                batchFrom = batchFrom || saleAt;
+                batchTo = saleAt;
+                const autoAt = new Date(Date.parse(saleAt) + 1).toISOString();
                 for (const item of sale.items) {
                     const result = db.prepare(
                         'UPDATE stock SET quantity=quantity-? WHERE store_id=? AND product_id=?'
@@ -705,7 +726,11 @@ function action(body) {
                     }
                 }
 
-                op('sale', storeId, sale.amount, sale.items, 'Смоделированный покупатель', sale.at);
+                op(
+                    'sale', storeId, sale.amount, sale.items,
+                    'Смоделированный покупатель · План покупателей',
+                    saleAt, plan.batchId, sale.day
+                );
 
                 for (const order of sale.autoOrders) {
                     const items = [{
@@ -722,8 +747,11 @@ function action(body) {
                             0,
                             items,
                             order.reason,
-                            new Date(Date.parse(sale.at) + 1).toISOString()
+                            autoAt,
+                            plan.batchId,
+                            sale.day
                         );
+                        batchTo = autoAt;
                         events.push(
                             order.name + ': ' +
                             (order.reason.includes('денег') ? 'не хватило денег' : 'нет записи склада')
@@ -745,31 +773,64 @@ function action(body) {
                         order.cost,
                         items,
                         'Автозаказ при низком остатке',
-                        new Date(Date.parse(sale.at) + 1).toISOString()
+                        autoAt,
+                        plan.batchId,
+                        sale.day
                     );
+                    batchTo = autoAt;
                     events.push(order.name + ': заказано ' + order.qty);
                 }
             }
 
+            const batchCheck = db.prepare(`
+              SELECT
+                COALESCE(SUM(CASE WHEN type='sale' THEN 1 ELSE 0 END),0) AS sale_count,
+                COALESCE(SUM(CASE WHEN type='sale' THEN amount ELSE 0 END),0) AS revenue,
+                COALESCE(SUM(CASE WHEN type='sale' THEN (
+                  SELECT COALESCE(SUM(CAST(json_extract(value,'$.qty') AS INTEGER)),0)
+                  FROM json_each(operations.items)
+                ) ELSE 0 END),0) AS units,
+                COUNT(*) AS operation_count
+              FROM operations WHERE batch_id=?
+            `).get(plan.batchId);
+
+            if (
+                batchCheck.sale_count !== plan.saleCount ||
+                batchCheck.units !== plan.units ||
+                batchCheck.revenue !== plan.revenue
+            ) {
+                throw Error('Симуляция не прошла контрольную сверку. Все изменения отменены, повторите расчёт.');
+            }
+
             const simulationMeta = {
+                batchId: plan.batchId,
+                operationCount: batchCheck.operation_count,
                 storeId: plan.storeId,
                 days: plan.days,
                 saleCount: plan.saleCount,
                 units: plan.units,
                 revenue: plan.revenue,
-                from: plan.from,
-                to: plan.to,
+                from: batchFrom,
+                to: batchTo,
                 confirmedAt: new Date().toISOString()
             };
             set('lastSimulation', simulationMeta);
             set('lastSimulation:' + plan.storeId, simulationMeta);
 
             return {
+                batchId: plan.batchId,
+                reconciliation: {
+                    expectedSales: plan.saleCount, actualSales: batchCheck.sale_count,
+                    expectedUnits: plan.units, actualUnits: batchCheck.units,
+                    expectedRevenue: plan.revenue, actualRevenue: batchCheck.revenue,
+                    operationCount: batchCheck.operation_count
+                },
                 message:
                     'Симуляция завершена: ' + plan.saleCount + ' покупок, ' +
                     plan.units + ' товаров, выручка ' +
                     plan.revenue.toLocaleString('ru-RU') +
-                    ' ₽. Пропущено из-за отсутствия товара: ' + plan.missed + '.',
+                    ' ₽. Сверка пройдена: ' + batchCheck.sale_count + '/' + plan.saleCount +
+                    ' покупок, ' + batchCheck.units + '/' + plan.units + ' единиц. Пропущено из-за отсутствия товара: ' + plan.missed + '.',
                 events
             };
         }

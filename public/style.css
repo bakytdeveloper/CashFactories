@@ -196,3 +196,6 @@ body{background:var(--bg);color:var(--ink)}
 .bar.today{background:linear-gradient(180deg,#f5c76f,#eea13a);}
 .tag.supply{background:#e5f2ff;color:#347fc9;}
 .tag.withdraw{background:#eee9ff;color:#705cc0;}
+
+/* Simulation traceability labels */
+.batch-ref{margin-top:4px;color:#477fc4;font-size:10px;font-weight:700;letter-spacing:.01em}
