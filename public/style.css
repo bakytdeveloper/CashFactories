@@ -171,3 +171,28 @@ body{background:var(--bg);color:var(--ink)}
 .tag.storePurchase{background:#fff3df;color:#a9782e}
 
 .dot.paused{background:#d6a04c;box-shadow:0 0 0 4px #fff0d6}
+
+/* Final visual polish: slightly brighter, still soft and friendly accents */
+:root{
+  --green:#438fe4;
+  --green2:#e8f3ff;
+  --orange:#f0a43a;
+  --blue-soft:#e5f2ff;
+  --blue-ink:#347fc9;
+  --gold-soft:#fff1d7;
+  --gold-ink:#a86b16;
+  --violet-soft:#eee9ff;
+  --violet-ink:#705cc0;
+}
+.brandmark{background:linear-gradient(145deg,#62b5f3,#397ed4);}
+.nav button.active{background:#e5f1ff;color:#347fc9;}
+.nav button.active .ico{background:#d5e9ff;color:#347fc9;}
+.btn{background:linear-gradient(135deg,#f0a43a,#f5b94f);}
+.btn:hover{background:linear-gradient(135deg,#e99525,#edaa38);}
+.btn.secondary{background:#e5f2ff;color:#347fc9;border-color:#d1e6ff;}
+.btn.ghost{background:#eee9ff;color:#705cc0;}
+.hero{background:linear-gradient(120deg,#e5f2ff 0%,#f0edff 100%);}
+.hero:after{background:#d3e8ff;}
+.bar.today{background:linear-gradient(180deg,#f5c76f,#eea13a);}
+.tag.supply{background:#e5f2ff;color:#347fc9;}
+.tag.withdraw{background:#eee9ff;color:#705cc0;}
