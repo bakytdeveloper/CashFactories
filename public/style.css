@@ -101,3 +101,73 @@ select:not([multiple]){appearance:none;-webkit-appearance:none;background-image:
 .locked-feature>h3{margin:0}
 .locked-feature>.sub{max-width:620px;line-height:1.65}
 .locked-feature>.goal-box{width:100%;margin-top:8px}
+
+
+/* CashFactories refresh: warm, friendly accents and clearer business states */
+:root{
+  --ink:#24324a;--muted:#7b8799;--line:#e7eaf3;--bg:#f6f8fc;--paper:#fff;
+  --green:#4b83d5;--green2:#eaf2ff;--orange:#e8a23c;--red:#d66b70;
+  --shadow:0 10px 28px #24395d0b;
+  --blue-soft:#eaf3ff;--blue-ink:#477fc4;
+  --gold-soft:#fff4df;--gold-ink:#a87524;
+  --violet-soft:#f1edff;--violet-ink:#7867b7;
+}
+body{background:var(--bg);color:var(--ink)}
+.sidebar{border-color:#e7ebf4;box-shadow:5px 0 24px #30476a08}
+.brandmark{background:linear-gradient(145deg,#5da4e8,#4779c9);box-shadow:0 5px 14px #4779c933}
+.nav button.active{background:#eaf2ff;color:#3f77bd}
+.nav button.active .ico{background:#dceaff;color:#3f77bd}
+.nav button:hover .ico{background:#f0edff;color:#7867b7}
+.crumb b{color:#477fc4}
+.btn{background:linear-gradient(135deg,#e6a13b,#edb45b);color:#fff;box-shadow:0 4px 12px #d99a3826}
+.btn:hover{background:linear-gradient(135deg,#d99128,#e5a84b)}
+.btn.secondary{background:#eaf3ff;color:#477fc4;border:1px solid #dce9fb;box-shadow:none}
+.btn.ghost{background:#f1efff;color:#7565b3}
+.btn.danger{background:#fff0f0;color:#bd5e67;box-shadow:none}
+.btn:disabled{opacity:.5;cursor:not-allowed;transform:none;box-shadow:none}
+.metric-icon{background:var(--blue-soft);color:var(--blue-ink)}
+.metric:nth-child(2) .metric-icon{background:var(--gold-soft);color:var(--gold-ink)}
+.metric:nth-child(3) .metric-icon{background:var(--violet-soft);color:var(--violet-ink)}
+.metric:nth-child(4) .metric-icon{background:#e8f7f2;color:#4b927e}
+.hero{background:linear-gradient(120deg,#eaf3ff 0%,#f2f0ff 100%)}
+.hero:after{background:#dceaff}
+.eyebrow{color:#6689bc}
+.stage-pill{color:#7b622f;background:#fff9e9}
+.panel,.metric,.store-card{border-color:#e8ebf4}
+.panel h3{color:#293953}
+.progress{background:#edf1f8}
+.progress i{background:linear-gradient(90deg,#6ba8e9,#9b8cdb)}
+.bar{background:#c5dafa}
+.bar.today{background:linear-gradient(180deg,#edbd68,#e5a13d)}
+.tag{background:#f0f3f9;color:#71809a}
+.tag.low,.tag.auto{background:#fff3df;color:#a9782e}
+.tag.good,.tag.sale{background:#e9f6ef;color:#4e9072}
+.tag.supply{background:#eaf3ff;color:#4e82bd}
+.tag.withdraw{background:#f2edff;color:#806db8}
+.store-card-active{border-color:#78a8e2;box-shadow:0 0 0 4px #e8f1ff,0 12px 28px #477fc414}
+.store-card-paused{background:#fafbfe;opacity:.88}
+.store-card-top,.store-card-actions,.expansion-price{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.store-card-actions{justify-content:flex-start;flex-wrap:wrap;margin-top:15px}
+.store-card-actions .btn{margin-top:0!important}
+.store-card .shop-emoji{display:inline-grid;place-items:center;width:42px;height:42px;border-radius:13px;background:#edf4ff}
+.expansion-panel{background:linear-gradient(120deg,#fff 0%,#fffaf0 100%)}
+.expansion-price{justify-content:flex-start;gap:36px;margin:8px 0 16px}
+.expansion-price strong{display:block;font:800 20px Manrope;color:#394b67;margin-top:4px}
+.warning-notice{background:#fff5e7;border-color:#f5dfb9;color:#956a2e}
+.chart-period{gap:4px;overflow:hidden}
+.chart-period .bar{width:min(24px,82%)}
+.chart-period .bar-wrap label{font-size:8px;white-space:nowrap}
+.money-cell{font-variant-numeric:tabular-nums}
+.toggle-switch.is-on{background:#76a9e2}
+.toggle-switch.is-on span{background:#fff}
+.form-card,.form-row input:focus,.field:focus{border-color:#a8c8ed}
+.toast{background:#314d72}
+@media(max-width:700px){
+  .expansion-price{gap:18px}
+  .expansion-price strong{font-size:16px}
+  .store-card-actions .btn{flex:1}
+}
+
+.tag.storePurchase{background:#fff3df;color:#a9782e}
+
+.dot.paused{background:#d6a04c;box-shadow:0 0 0 4px #fff0d6}

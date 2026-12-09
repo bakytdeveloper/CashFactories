@@ -27,7 +27,8 @@ const defaultProducts = [
 db.exec(`
   PRAGMA journal_mode=WAL;
   CREATE TABLE IF NOT EXISTS stores(
-    id TEXT PRIMARY KEY, name TEXT, location TEXT, created_at TEXT
+    id TEXT PRIMARY KEY, name TEXT, location TEXT, created_at TEXT,
+    is_active INTEGER NOT NULL DEFAULT 1
   );
   CREATE TABLE IF NOT EXISTS products(
     id TEXT PRIMARY KEY, name TEXT, category TEXT, cost INTEGER,
@@ -36,6 +37,14 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS stock(
     store_id TEXT, product_id TEXT, quantity INTEGER,
     PRIMARY KEY(store_id, product_id)
+  );
+  CREATE TABLE IF NOT EXISTS store_products(
+    store_id TEXT NOT NULL, product_id TEXT NOT NULL,
+    cost INTEGER NOT NULL, price INTEGER NOT NULL,
+    min_stock INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY(store_id, product_id),
+    FOREIGN KEY(store_id) REFERENCES stores(id),
+    FOREIGN KEY(product_id) REFERENCES products(id)
   );
   CREATE TABLE IF NOT EXISTS operations(
     id TEXT PRIMARY KEY, type TEXT, store_id TEXT, at TEXT,
@@ -56,6 +65,16 @@ db.transaction = fn => {
     }
 };
 
+// Безопасные миграции для уже существующих баз SQLite.
+const storeColumns = db.prepare('PRAGMA table_info(stores)').all().map(row => row.name);
+if (!storeColumns.includes('is_active')) {
+    db.exec('ALTER TABLE stores ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1');
+}
+db.exec(`
+  INSERT OR IGNORE INTO store_products(store_id,product_id,cost,price,min_stock,active)
+  SELECT st.id,p.id,p.cost,p.price,p.min_stock,p.active FROM stores st CROSS JOIN products p;
+`);
+
 const get = (key, fallback) => {
     const row = db.prepare('SELECT value FROM settings WHERE key=?').get(key);
     return row ? JSON.parse(row.value) : fallback;
@@ -69,7 +88,7 @@ db.prepare("UPDATE stores SET name='CashFactories' WHERE id='s1' AND name='Уг�
 db.prepare("UPDATE stores SET name=replace(name,'Уголёк','CashFactories') WHERE name LIKE 'Уголёк №%'").run();
 
 if (!db.prepare('SELECT 1 FROM stores LIMIT 1').get()) {
-    db.prepare('INSERT INTO stores VALUES(?,?,?,?)').run(
+    db.prepare('INSERT INTO stores(id,name,location,created_at) VALUES(?,?,?,?)').run(
         's1', 'CashFactories', 'Центральный район', new Date().toISOString()
     );
 
@@ -77,6 +96,8 @@ if (!db.prepare('SELECT 1 FROM stores LIMIT 1').get()) {
         db.prepare('INSERT INTO products VALUES(?,?,?,?,?,?,1)')
             .run(id, name, category, cost, price, minStock);
         db.prepare('INSERT INTO stock VALUES(?,?,?)').run('s1', id, quantity);
+        db.prepare('INSERT OR IGNORE INTO store_products VALUES(?,?,?,?,?,1)')
+            .run('s1', id, cost, price, minStock);
     }
 
     for (const [key, value] of Object.entries({
@@ -86,6 +107,31 @@ if (!db.prepare('SELECT 1 FROM stores LIMIT 1').get()) {
         adapt: { weights: {}, runs: [] },
         day: 1
     })) set(key, value);
+}
+
+// Новые магазины и товары всегда получают собственные настройки ассортимента.
+db.exec(`
+  INSERT OR IGNORE INTO store_products(store_id,product_id,cost,price,min_stock,active)
+  SELECT st.id,p.id,p.cost,p.price,p.min_stock,p.active FROM stores st CROSS JOIN products p;
+`);
+
+function autoConfig(storeId) {
+    return get('auto:' + storeId, get('auto', { enabled: false, rules: [] }));
+}
+
+for (const store of db.prepare('SELECT id FROM stores').all()) {
+    const key = 'auto:' + store.id;
+    if (!db.prepare('SELECT 1 FROM settings WHERE key=?').get(key)) {
+        set(key, get('auto', { enabled: false, rules: [] }));
+    }
+}
+
+function storeProduct(storeId, productId) {
+    return db.prepare(`
+      SELECT p.id,p.name,p.category,sp.cost,sp.price,sp.min_stock,sp.active
+      FROM products p JOIN store_products sp ON sp.product_id=p.id
+      WHERE sp.store_id=? AND p.id=?
+    `).get(storeId, productId);
 }
 
 function state() {
@@ -99,7 +145,7 @@ function state() {
     const sales = operations.filter(row => row.type === 'sale');
     const revenue = sales.reduce((sum, row) => sum + row.amount, 0);
     const spend = operations
-        .filter(row => ['supply', 'auto'].includes(row.type))
+        .filter(row => ['supply', 'auto', 'storePurchase'].includes(row.type))
         .reduce((sum, row) => sum + row.amount, 0);
     const owner = operations
         .filter(row => row.type === 'withdraw')
@@ -108,6 +154,7 @@ function state() {
     return {
         stores,
         products,
+        storeProducts: db.prepare('SELECT * FROM store_products').all(),
         stock,
         operations,
         stage: get('stage', 'kiosk'),
@@ -116,8 +163,12 @@ function state() {
         revenue,
         spend,
         profit: revenue - spend,
-        auto: get('auto', { enabled: false, rules: [] }),
-        adapt: get('adapt', { weights: {}, runs: [] }),
+        auto: autoConfig('s1'),
+        autoByStore: Object.fromEntries(stores.map(store => [store.id, autoConfig(store.id)])),
+        adapt: get('adapt:' + 's1', get('adapt', { weights: {}, runs: [] })),
+        adaptByStore: Object.fromEntries(stores.map(store => [store.id, get('adapt:' + store.id, get('adapt', { weights: {}, runs: [] }))])),
+        lastSimulation: get('lastSimulation', null),
+        lastSimulationByStore: Object.fromEntries(stores.map(store => [store.id, get('lastSimulation:' + store.id, null)])),
         day: get('day', 1),
         metrics: {
             salesCount: sales.length,
@@ -145,6 +196,14 @@ function stockMap(storeId) {
 function assertStore(storeId) {
     if (!db.prepare('SELECT 1 FROM stores WHERE id=?').get(storeId)) {
         throw Error('Магазин не найден. Выберите существующую точку.');
+    }
+}
+
+function assertStoreActive(storeId) {
+    assertStore(storeId);
+    const store = db.prepare('SELECT is_active FROM stores WHERE id=?').get(storeId);
+    if (!store || store.is_active !== 1) {
+        throw Error('Этот магазин неактивен. Включите его на странице «Магазины», чтобы проводить операции.');
     }
 }
 
@@ -230,12 +289,16 @@ function planAutoOrders(stocks, balance, products, config) {
 function autoOrder(storeId) {
     assertStore(storeId);
 
-    const config = get('auto', { enabled: false, rules: [] });
+    const config = autoConfig(storeId);
 
-    // Важно: общий выключатель отключает автозаказы целиком.
     if (get('stage', 'kiosk') === 'kiosk' || config.enabled !== true) return [];
+    if (db.prepare('SELECT is_active FROM stores WHERE id=?').get(storeId)?.is_active !== 1) return [];
 
-    const products = db.prepare('SELECT * FROM products WHERE active=1 ORDER BY id').all();
+    const products = db.prepare(`
+      SELECT p.id,p.name,p.category,sp.cost,sp.price,sp.min_stock,sp.active
+      FROM products p JOIN store_products sp ON sp.product_id=p.id
+      WHERE sp.store_id=? AND sp.active=1 ORDER BY p.id
+    `).all(storeId);
     const stocks = stockMap(storeId);
     const plan = planAutoOrders(stocks, state().balance, products, config);
     const events = [];
@@ -282,9 +345,10 @@ function generationFingerprint(storeId) {
         balance: state().balance,
         day: get('day', 1),
         products,
+        storeProducts: db.prepare('SELECT * FROM store_products WHERE store_id=? ORDER BY product_id').all(storeId),
         stock: stockMap(storeId),
-        auto: get('auto', { enabled: false, rules: [] }),
-        weights: get('adapt', { weights: {} }).weights || {}
+        auto: autoConfig(storeId),
+        weights: get('adapt:' + storeId, get('adapt', { weights: {} })).weights || {}
     });
 }
 
@@ -292,8 +356,11 @@ function action(body) {
     return db.transaction(() => {
         const storeId = typeof body.storeId === 'string' && body.storeId ? body.storeId : 's1';
 
-        if (['sale', 'supply', 'withdraw', 'previewGenerate', 'confirmGenerate'].includes(body.action)) {
+        if (['sale', 'supply', 'withdraw', 'previewGenerate', 'confirmGenerate', 'autoConfig', 'purchaseStore', 'upgrade'].includes(body.action)) {
             assertStore(storeId);
+        }
+        if (['sale', 'supply', 'previewGenerate', 'confirmGenerate'].includes(body.action)) {
+            assertStoreActive(storeId);
         }
 
         if (body.action === 'sale' || body.action === 'supply') {
@@ -323,9 +390,8 @@ function action(body) {
             let total = 0;
 
             for (const [productId, quantity] of quantities) {
-                const product = db.prepare(
-                    'SELECT * FROM products WHERE id=? AND active=1'
-                ).get(productId);
+                const product = storeProduct(storeId, productId);
+                if (product && product.active !== 1) throw Error('Товар отключён в текущем магазине.');
 
                 if (!product) throw Error('Проверьте товар: он не найден или отключён.');
 
@@ -436,11 +502,9 @@ function action(body) {
 
                 seen.add(rule.productId);
 
-                const product = db.prepare(
-                    'SELECT cost FROM products WHERE id=? AND active=1'
-                ).get(rule.productId);
+                const product = storeProduct(storeId, rule.productId);
 
-                if (!product) throw Error('Правило ссылается на отсутствующий товар.');
+                if (!product || product.active !== 1) throw Error('Правило ссылается на товар, отключённый в этом магазине.');
 
                 if (
                     typeof rule.threshold !== 'number' ||
@@ -471,7 +535,7 @@ function action(body) {
             }
 
             // Сначала сохраняем настройки, затем немедленно проверяем склад.
-            set('auto', { enabled: body.enabled === true, rules });
+            set('auto:' + storeId, { enabled: body.enabled === true, rules });
             generationPlans.clear();
 
             // Если включённый товар уже на пороге или ниже, заказ выполняется сейчас.
@@ -496,13 +560,15 @@ function action(body) {
 
             const days = body.days;
             const base = Date.now() - days * 86400000;
-            const products = db.prepare(
-                'SELECT * FROM products WHERE active=1 ORDER BY id'
-            ).all();
-            const adapt = get('adapt', { weights: {} });
+            const products = db.prepare(`
+              SELECT p.id,p.name,p.category,sp.cost,sp.price,sp.min_stock,sp.active
+              FROM products p JOIN store_products sp ON sp.product_id=p.id
+              WHERE sp.store_id=? AND sp.active=1 ORDER BY p.id
+            `).all(storeId);
+            const adapt = get('adapt:' + storeId, get('adapt', { weights: {} }));
             const auto = get('stage', 'kiosk') === 'kiosk'
                 ? { enabled: false, rules: [] }
-                : get('auto', { enabled: false, rules: [] });
+                : autoConfig(storeId);
 
             const stocks = stockMap(storeId);
             let balance = state().balance;
@@ -583,6 +649,8 @@ function action(body) {
             generationPlans.set(planId, {
                 storeId,
                 days,
+                from: new Date(base).toISOString(),
+                to: new Date(base + days * 86400000).toISOString(),
                 sales,
                 saleCount: sales.length,
                 missed,
@@ -683,6 +751,19 @@ function action(body) {
                 }
             }
 
+            const simulationMeta = {
+                storeId: plan.storeId,
+                days: plan.days,
+                saleCount: plan.saleCount,
+                units: plan.units,
+                revenue: plan.revenue,
+                from: plan.from,
+                to: plan.to,
+                confirmedAt: new Date().toISOString()
+            };
+            set('lastSimulation', simulationMeta);
+            set('lastSimulation:' + plan.storeId, simulationMeta);
+
             return {
                 message:
                     'Симуляция завершена: ' + plan.saleCount + ' покупок, ' +
@@ -694,7 +775,7 @@ function action(body) {
         }
 
         if (body.action === 'adapt') {
-            const rows = db.prepare("SELECT items FROM operations WHERE type='sale'").all();
+            const rows = db.prepare("SELECT items FROM operations WHERE type='sale' AND store_id=?").all(storeId);
 
             if (rows.length < 5) throw Error('Нужно минимум 5 продаж для адаптации.');
 
@@ -707,7 +788,7 @@ function action(body) {
             }
 
             const max = Math.max(1, ...Object.values(totals));
-            const config = get('adapt', { weights: {}, runs: [] });
+            const config = get('adapt:' + storeId, { weights: {}, runs: [] });
 
             config.weights = {};
 
@@ -724,7 +805,7 @@ function action(body) {
                 totals
             });
 
-            set('adapt', config);
+            set('adapt:' + storeId, config);
             generationPlans.clear();
 
             return {
@@ -735,7 +816,7 @@ function action(body) {
         }
 
         if (body.action === 'resetAdapt') {
-            set('adapt', { weights: {}, runs: [] });
+            set('adapt:' + storeId, { weights: {}, runs: [] });
             generationPlans.clear();
             return { message: 'Адаптация сброшена, история сохранена.' };
         }
@@ -745,8 +826,9 @@ function action(body) {
             db.exec('DELETE FROM operations');
             db.prepare('DELETE FROM stock WHERE store_id<>?').run('s1');
             db.prepare('DELETE FROM stores WHERE id<>?').run('s1');
-            db.prepare('UPDATE stores SET name=?,location=? WHERE id=?')
+            db.prepare('UPDATE stores SET name=?,location=?,is_active=1 WHERE id=?')
                 .run('CashFactories', 'Главный магазин', 's1');
+            db.exec('DELETE FROM store_products');
 
             for (const [id, name, category, cost, price, minStock, quantity] of defaultProducts) {
                 db.prepare(`
@@ -764,17 +846,23 @@ function action(body) {
           INSERT INTO stock VALUES(?,?,?)
           ON CONFLICT(store_id,product_id) DO UPDATE SET quantity=excluded.quantity
         `).run('s1', id, quantity);
+                db.prepare('INSERT INTO store_products VALUES(?,?,?,?,?,1)')
+                    .run('s1', id, cost, price, minStock);
             }
 
             db.exec("DELETE FROM stock WHERE product_id NOT IN ('p1','p2','p3','p4','p5','p6','p7','p8')");
             db.exec("DELETE FROM products WHERE id NOT IN ('p1','p2','p3','p4','p5','p6','p7','p8')");
 
+            for (const row of db.prepare("SELECT key FROM settings WHERE key LIKE 'auto:%' OR key LIKE 'adapt:%' OR key LIKE 'lastSimulation:%'").all()) {
+                db.prepare('DELETE FROM settings WHERE key=?').run(row.key);
+            }
             for (const [key, value] of Object.entries({
                 stage: 'kiosk',
                 owner: 0,
                 auto: { enabled: false, rules: [] },
                 adapt: { weights: {}, runs: [] },
-                day: 1
+                day: 1,
+                lastSimulation: null
             })) set(key, value);
 
             return { message: 'Демо сброшено: восстановлен стандартный каталог из 8 товаров.' };
@@ -808,12 +896,19 @@ function action(body) {
                 const number = db.prepare('SELECT count(*) n FROM stores').get().n + 1;
                 const id = 's' + Date.now();
 
-                db.prepare('INSERT INTO stores VALUES(?,?,?,?)')
+                db.prepare('INSERT INTO stores(id,name,location,created_at,is_active) VALUES(?,?,?,?,1)')
                     .run(id, 'CashFactories №' + number, 'Район ' + number, new Date().toISOString());
 
-                for (const product of db.prepare('SELECT id FROM products').all()) {
-                    db.prepare('INSERT INTO stock VALUES(?,?,0)').run(id, product.id);
+                const sourceSettings = db.prepare(
+                    'SELECT product_id,cost,price,min_stock,active FROM store_products WHERE store_id=?'
+                ).all(storeId);
+                for (const product of sourceSettings) {
+                    db.prepare('INSERT INTO stock VALUES(?,?,0)').run(id, product.product_id);
+                    db.prepare('INSERT INTO store_products VALUES(?,?,?,?,?,?)')
+                        .run(id, product.product_id, product.cost, product.price, product.min_stock, product.active);
                 }
+                set('auto:' + id, { enabled: false, rules: [] });
+                set('adapt:' + id, { weights: {}, runs: [] });
 
                 set('stage', 'chain');
                 generationPlans.clear();
@@ -821,6 +916,51 @@ function action(body) {
             }
 
             return { message: 'Торговая сеть уже открыта.', info: true };
+        }
+
+        if (body.action === 'purchaseStore') {
+            if (get('stage', 'kiosk') !== 'chain') {
+                throw Error('Сначала откройте этап торговой сети.');
+            }
+            const count = db.prepare('SELECT count(*) n FROM stores').get().n;
+            const price = 75000 + Math.max(0, count - 2) * 25000;
+            if (state().balance < price) {
+                return { message: 'Для покупки нового магазина нужно ' + price.toLocaleString('ru-RU') +
+                        ' ₽. Доступно ' + state().balance.toLocaleString('ru-RU') + ' ₽.', info: true };
+            }
+            const number = count + 1;
+            const id = 's' + randomUUID().replace(/-/g, '').slice(0, 12);
+            const name = String(body.name || ('CashFactories №' + number)).trim().slice(0, 60);
+            const location = String(body.location || ('Район ' + number)).trim().slice(0, 100);
+            if (!name || !location) throw Error('Укажите название и район нового магазина.');
+            db.prepare('INSERT INTO stores(id,name,location,created_at,is_active) VALUES(?,?,?,?,1)')
+                .run(id, name, location, new Date().toISOString());
+            const sourceSettings = db.prepare(
+                'SELECT product_id,cost,price,min_stock,active FROM store_products WHERE store_id=?'
+            ).all(storeId);
+            for (const product of sourceSettings) {
+                db.prepare('INSERT INTO stock VALUES(?,?,0)').run(id, product.product_id);
+                db.prepare('INSERT INTO store_products VALUES(?,?,?,?,?,?)')
+                    .run(id, product.product_id, product.cost, product.price, product.min_stock, product.active);
+            }
+            set('auto:' + id, { enabled: false, rules: [] });
+            set('adapt:' + id, { weights: {}, runs: [] });
+            op('storePurchase', storeId, price, [], 'Покупка магазина «' + name + '»');
+            generationPlans.clear();
+            return { message: 'Магазин «' + name + '» куплен за ' + price.toLocaleString('ru-RU') + ' ₽. Создан отдельный склад.' , newStoreId:id };
+        }
+
+        if (body.action === 'setStoreActive') {
+            const target = db.prepare('SELECT * FROM stores WHERE id=?').get(body.targetStoreId);
+            if (!target) throw Error('Магазин не найден.');
+            const active = body.active === true;
+            const activeCount = db.prepare('SELECT count(*) n FROM stores WHERE is_active=1').get().n;
+            if (!active && target.is_active === 1 && activeCount <= 1) {
+                throw Error('Нельзя отключить последний активный магазин сети.');
+            }
+            db.prepare('UPDATE stores SET is_active=? WHERE id=?').run(active ? 1 : 0, target.id);
+            generationPlans.clear();
+            return { message: active ? 'Магазин активирован.' : 'Магазин приостановлен. Продажи и закупки отключены.' };
         }
 
         if (body.action === 'addProduct') {
@@ -847,10 +987,25 @@ function action(body) {
 
             for (const store of db.prepare('SELECT id FROM stores').all()) {
                 db.prepare('INSERT INTO stock VALUES(?,?,0)').run(store.id, id);
+                db.prepare('INSERT INTO store_products VALUES(?,?,?,?,?,1)')
+                    .run(store.id, id, cost, price, minStock);
             }
 
             generationPlans.clear();
             return { message: 'Товар «' + name + '» добавлен.' };
+        }
+
+        if (body.action === 'setStoreProductActive') {
+            const product = storeProduct(storeId, body.productId);
+            if (!product) throw Error('Товар не найден в ассортименте магазина.');
+            const active = body.active === true;
+            if (!active && qty(storeId, product.id) > 0) {
+                throw Error('Нельзя отключить товар, пока он есть на складе. Сначала реализуйте остаток.');
+            }
+            db.prepare('UPDATE store_products SET active=? WHERE store_id=? AND product_id=?')
+                .run(active ? 1 : 0, storeId, product.id);
+            generationPlans.clear();
+            return { message: active ? 'Товар включён в ассортимент магазина.' : 'Товар отключён в этом магазине.' };
         }
 
         if (body.action === 'deleteProduct') {
@@ -869,16 +1024,21 @@ function action(body) {
             }
 
             db.prepare('DELETE FROM stock WHERE product_id=?').run(product.id);
+            db.prepare('DELETE FROM store_products WHERE product_id=?').run(product.id);
             db.prepare('DELETE FROM products WHERE id=?').run(product.id);
 
-            const auto = get('auto', { enabled: false, rules: [] });
-            auto.rules = (auto.rules || []).filter(rule => rule.productId !== product.id);
-            auto.enabled = auto.rules.some(rule => rule.enabled);
-            set('auto', auto);
+            for (const store of db.prepare('SELECT id FROM stores').all()) {
+                const auto = autoConfig(store.id);
+                auto.rules = (auto.rules || []).filter(rule => rule.productId !== product.id);
+                auto.enabled = auto.rules.some(rule => rule.enabled);
+                set('auto:' + store.id, auto);
+            }
 
-            const adapt = get('adapt', { weights: {}, runs: [] });
-            delete adapt.weights[product.id];
-            set('adapt', adapt);
+            for (const store of db.prepare('SELECT id FROM stores').all()) {
+                const adapt = get('adapt:' + store.id, { weights: {}, runs: [] });
+                delete adapt.weights[product.id];
+                set('adapt:' + store.id, adapt);
+            }
 
             generationPlans.clear();
             return {
@@ -907,9 +1067,10 @@ function action(body) {
                 throw Error('Цены и минимум должны быть целыми числами; проверьте, что цена продажи выше закупочной.');
             }
 
-            db.prepare(
-                'UPDATE products SET name=?,category=?,cost=?,price=?,min_stock=? WHERE id=?'
-            ).run(name, String(body.category || product.category), cost, price, minStock, product.id);
+            db.prepare('UPDATE products SET name=?,category=? WHERE id=?')
+                .run(name, String(body.category || product.category), product.id);
+            db.prepare('UPDATE store_products SET cost=?,price=?,min_stock=? WHERE store_id=? AND product_id=?')
+                .run(cost, price, minStock, storeId, product.id);
 
             generationPlans.clear();
             return { message: 'Товар «' + name + '» обновлён.' };
